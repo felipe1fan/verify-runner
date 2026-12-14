@@ -1,0 +1,113 @@
+# Runs another project's install, detector and tests on a GitHub-hosted machine.
+# Why here: third-party code must not run on the user's PC. The job gets no secrets and a
+# token without permissions, and it never checks out this repository.
+name: verify
+run-name: "${{ inputs.repo }} ${{ inputs.label }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo: {description: "Target repository, owner/name", required: true, type: string}
+      ref: {description: "Commit SHA or branch of the target", required: true, type: string}
+      setup: {description: "Shell: install dependencies", required: false, type: string, default: ""}
+      detect: {description: "Shell: detector; output is recorded, exit code is not judged", required: false, type: string, default: ""}
+      check: {description: "Shell: build and tests; runs before and after the patch", required: false, type: string, default: ""}
+      patch: {description: "gzip+base64 of a git patch; empty = baseline only", required: false, type: string, default: ""}
+      label: {description: "Shown in the run name; tools/verify.py finds its run by it", required: false, type: string, default: ""}
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REPO: ${{ inputs.repo }}
+      REF: ${{ inputs.ref }}
+      SETUP: ${{ inputs.setup }}
+      DETECT: ${{ inputs.detect }}
+      CHECK: ${{ inputs.check }}
+      PATCH: ${{ inputs.patch }}
+      NO_COLOR: "1"
+    steps:
+      - name: Tools
+        run: pipx install uv
+
+      - name: Clone target
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "bad repo: $REPO"; exit 1; }
+          git init -q target
+          cd target
+          git remote add origin "https://github.com/$REPO.git"
+          git fetch -q --depth 1 origin "$REF"
+          git checkout -q FETCH_HEAD
+
+      - name: Run phases
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/report"; mkdir -p "$out"
+          phase() {
+            local name="$1" cmd="$2" start=$SECONDS code=0
+            if [ -z "$cmd" ]; then return 0; fi
+            echo "::group::$name"
+            (cd target && bash -eo pipefail -c "$cmd") 2>&1 | tee "$out/$name.log" || code=$?
+            echo "::endgroup::"
+            echo "$code" > "$out/$name.exit"
+            echo "| $name | $code | $((SECONDS - start)) s |" >> "$out/phases.md"
+          }
+          exit_of() { cat "$out/$1.exit" 2>/dev/null || echo none; }
+          # before|after: true when the check ran and it and its setup exited 0
+          ok() {
+            local s c
+            s="$(exit_of "setup_$1")"; c="$(exit_of "check_$1")"
+            [ "$c" = 0 ] && { [ "$s" = 0 ] || [ "$s" = none ]; }
+          }
+
+          phase setup_before "$SETUP"
+          phase detect "$DETECT"
+          phase check_before "$CHECK"
+
+          if [ -z "$PATCH" ]; then
+            if ok before; then verdict=baseline-ok; else verdict=baseline-failed; fi
+          else
+            echo "$PATCH" | base64 -d | gunzip > "$out/change.patch"
+            # A clean tree, so the second install cannot reuse a dependency the patch removed.
+            git -C target clean -xfdq
+            if git -C target apply "$out/change.patch" 2> "$out/apply.log"; then
+              git -C target diff --stat > "$out/diffstat.txt"
+              phase setup_after "$SETUP"
+              phase check_after "$CHECK"
+              git -C target diff > "$out/final.patch"
+              if ok before && ok after; then verdict=pass
+              elif ok before; then verdict=regression
+              elif ok after; then verdict=pass-baseline-failed
+              else verdict=baseline-failed; fi
+            else
+              verdict=patch-failed
+            fi
+          fi
+
+          {
+            echo "# verify: $REPO"
+            echo
+            echo "- commit: $(git -C target rev-parse HEAD)"
+            echo "- verdict: **$verdict**"
+            echo
+            echo "| phase | exit | time |"
+            echo "|---|---|---|"
+            cat "$out/phases.md" 2>/dev/null
+            for f in apply detect check_before check_after; do
+              [ -s "$out/$f.log" ] || continue
+              echo; echo "## $f (last 40 lines)"; echo; echo '~~~'; tail -n 40 "$out/$f.log"; echo '~~~'
+            done
+          } > "$out/report.md"
+          cat "$out/report.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "$verdict" > "$out/verdict.txt"
+          case "$verdict" in regression|patch-failed) exit 1 ;; esac
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: report
+          path: ${{ runner.temp }}/report
+          retention-days: 7
