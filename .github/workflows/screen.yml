@@ -1,0 +1,281 @@
+# Screens many repositories for removable dependencies and dead code, one matrix job each.
+# Why here: install scripts and detectors of other projects must not run on the user's PC. The jobs get no
+# secrets and a token without permissions, and they never check out this repository.
+# Started by tools/screen.py; the target list is one JSON input.
+name: screen
+run-name: "screen ${{ inputs.label }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets: {description: "JSON list of {repo, ecosystem, slug}; at most 256 entries", required: true, type: string}
+      label: {description: "Shown in the run name; tools/screen.py finds its run by it", required: false, type: string, default: ""}
+      timeout_minutes: {description: "Job time limit in minutes", required: false, type: string, default: "20"}
+
+permissions: {}
+
+jobs:
+  screen:
+    name: ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes) }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(inputs.targets) }}
+    env:
+      REPO: ${{ matrix.repo }}
+      ECOSYSTEM: ${{ matrix.ecosystem }}
+      SLUG: ${{ matrix.slug }}
+      TIMEOUT_MIN: ${{ inputs.timeout_minutes }}
+      NO_COLOR: "1"
+    steps:
+      - name: Tools
+        if: matrix.ecosystem == 'python'
+        run: pipx install uv
+
+      - name: Clone target
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "bad repo: $REPO"; exit 1; }
+          case "$ECOSYSTEM" in python|js|rust|go) ;; *) echo "bad ecosystem: $ECOSYSTEM"; exit 1 ;; esac
+          git clone -q --depth 1 "https://github.com/$REPO.git" target
+
+      - name: Normalizer
+        run: |
+          cat > "$RUNNER_TEMP/normalize.py" <<'PY'
+          """Turns detector output into hits.json. Drops known false positives into "dropped"; raw logs stay beside it."""
+          import fnmatch, json, os, pathlib, re
+
+          eco = os.environ["ECOSYSTEM"]
+          out = pathlib.Path(os.environ["OUT"])
+          tgt = pathlib.Path(os.environ["TARGET"])
+          MAX_HITS = 300
+          hits, dropped, notes = [], [], []
+
+          def code(name):
+              try:
+                  return int((out / f"{name}.exit").read_text().strip())
+              except Exception:
+                  return None
+
+          def text(name):
+              try:
+                  return (out / name).read_text(errors="replace")
+              except Exception:
+                  return ""
+
+          def jload(name, default):
+              try:
+                  return json.loads(text(name))
+              except Exception:
+                  notes.append(f"{name} missing or not JSON")
+                  return default
+
+          def hit(detector, kind, name, file="", line=0, note=""):
+              hits.append({"detector": detector, "kind": kind, "name": name, "file": file, "line": line, "note": note})
+
+          def drop(detector, kind, name, reason, file=""):
+              dropped.append({"detector": detector, "kind": kind, "name": name, "file": file, "reason": reason})
+
+          def generated(path):
+              if re.search(r"(\.pb\.go|_gen\.go|\.gen\.go|zz_generated.*|_string\.go|\.pb\.gw\.go)$", path):
+                  return True
+              try:
+                  with open(tgt / path, errors="replace") as f:
+                      return any("Code generated" in next(f, "") for _ in range(5))
+              except Exception:
+                  return False
+
+          # Known false positives, docs/PROCEDURE.md "Detect".
+          PY_DEV = ["pytest*", "*-pytest", "ruff", "pre-commit", "pre_commit", "mypy", "black", "flake8*", "isort", "tox*", "nox",
+                    "coverage", "pylint", "pyright", "bandit", "codespell", "sphinx*", "mkdocs*", "build", "twine", "wheel",
+                    "setuptools*", "hatch*", "flit*", "poetry-core", "types-*", "*-stubs", "commitizen", "bump*version",
+                    "towncrier", "pip-tools", "interrogate", "vulture", "cov*", "tomli", "tomli-w"]
+
+          def py():
+              for d in jload("deptry.json", []):
+                  e = d.get("error", {})
+                  if e.get("code") != "DEP002":
+                      continue
+                  name = str(d.get("module", ""))
+                  loc = d.get("location") or {}
+                  if any(fnmatch.fnmatch(name.lower(), p) for p in PY_DEV):
+                      drop("deptry", "unused-dependency", name, "dev tool", loc.get("file", ""))
+                  else:
+                      hit("deptry", "unused-dependency", name, loc.get("file", ""), loc.get("line") or 0)
+
+          def js():
+              found = {}
+              k = jload("knip.json", {})
+              issues = k.get("issues", []) if isinstance(k, dict) else []
+              if isinstance(issues, dict):
+                  issues = [dict(v, file=f) for f, v in issues.items()]
+              for it in issues:
+                  for key, kind in (("dependencies", "unused-dependency"), ("devDependencies", "unused-dev-dependency")):
+                      for e in it.get(key, []) or []:
+                          name = e.get("name") if isinstance(e, dict) else e
+                          found.setdefault((kind, name), {"file": it.get("file", ""), "by": set()})["by"].add("knip")
+              dc = jload("depcheck.json", {})
+              for key, kind in (("dependencies", "unused-dependency"), ("devDependencies", "unused-dev-dependency")):
+                  for name in (dc.get(key, []) if isinstance(dc, dict) else []):
+                      found.setdefault((kind, name), {"file": "package.json", "by": set()})["by"].add("depcheck")
+              try:
+                  scripts = json.dumps(json.loads((tgt / "package.json").read_text()).get("scripts", {}))
+              except Exception:
+                  scripts = ""
+              ts_config = any(tgt.glob("*.config.ts")) or any(tgt.glob("*.config.mts")) or any(tgt.glob("*.config.cts"))
+              for (kind, name), v in sorted(found.items(), key=lambda kv: str(kv[0])):
+                  det = "+".join(sorted(v["by"]))
+                  base = name.split("/")[-1]
+                  if re.search(r"(?<![\w@/-])" + re.escape(name) + r"(?![\w-])", scripts) or (base != name and re.search(r"(?<![\w-])" + re.escape(base) + r"(?![\w-])", scripts)):
+                      drop(det, kind, name, "used in package.json scripts", v["file"])
+                  elif name == "ts-node" and ts_config:
+                      drop(det, kind, name, "ts-node with a TypeScript config file", v["file"])
+                  elif name.startswith("@types/") and len(v["by"]) < 2:
+                      drop(det, kind, name, "@types package seen by one detector only (transitive typings)", v["file"])
+                  else:
+                      hit(det, kind, name, v["file"], 0, "types package; check typings use" if name.startswith("@types/") else "")
+
+          def rust():
+              crate_path = ""
+              for ln in text("machete.txt").splitlines():
+                  m = re.match(r"^(\S+) -- (.+):$", ln)
+                  if m:
+                      crate_path = m.group(2)
+                  elif ln.startswith("\t") and crate_path:
+                      hit("cargo-machete", "unused-dependency", ln.strip(), crate_path)
+
+          def go():
+              minus, plus = set(), set()
+              for ln in text("tidy.diff").splitlines():
+                  if ln.startswith(("---", "+++")):
+                      continue
+                  m = re.match(r"^([-+])\s*(?:require\s+)?(\S+)\s+v\S+", ln)
+                  if m:
+                      (minus if m.group(1) == "-" else plus).add(m.group(2))
+              for mod in sorted(minus - plus):
+                  hit("go mod tidy", "unused-module", mod, "go.mod")
+              for ln in text("staticcheck.txt").splitlines():
+                  m = re.match(r"^(\S+\.go):(\d+):\d+: (.*) \(U1000\)$", ln)
+                  if not m:
+                      continue
+                  if generated(m.group(1)):
+                      drop("staticcheck", "unused-code", m.group(3), "generated file", m.group(1))
+                  else:
+                      hit("staticcheck", "unused-code", m.group(3), m.group(1), int(m.group(2)))
+              n = 0
+              for ln in text("deadcode.txt").splitlines():
+                  m = re.match(r"^(\S+\.go):(\d+):\d+: unreachable func: (.*)$", ln)
+                  if not m:
+                      continue
+                  if generated(m.group(1)):
+                      drop("deadcode", "unreachable-func", m.group(3), "generated file", m.group(1))
+                  elif n < MAX_HITS:
+                      n += 1
+                      hit("deadcode", "unreachable-func", m.group(3), m.group(1), int(m.group(2)), "noisy on libraries")
+
+          PHASES = {"python": ["deptry"], "js": ["knip", "depcheck"], "rust": ["machete"], "go": ["tidy", "staticcheck", "deadcode"]}
+          detect_names = PHASES[eco]
+          codes = {n: code(n) for n in ["setup"] + detect_names}
+          status = "ok"
+          try:
+              {"python": py, "js": js, "rust": rust, "go": go}[eco]()
+          except Exception as e:
+              status = "normalize-failed"
+              notes.append(repr(e))
+          bad_detect = [n for n in detect_names if codes[n] not in (0, 1)]
+          if status == "ok" and bad_detect:
+              status = "timeout" if any(codes[n] == 124 for n in bad_detect) else "detector-failed"
+          if codes["setup"] not in (0, None):
+              # Without an install the detectors guess; keep their findings in dropped.
+              status = "install-failed"
+              for h in hits:
+                  dropped.append(dict(h, reason="install failed"))
+              hits.clear()
+          result = {"v": 1, "repo": os.environ["REPO"], "ecosystem": eco, "sha": os.environ.get("SHA", ""), "status": status,
+                    "exit_codes": codes, "hits": hits[:MAX_HITS], "dropped": dropped[:MAX_HITS], "notes": notes}
+          (out / "hits.json").write_text(json.dumps(result, indent=1))
+          PY
+
+      - name: Install and detect
+        run: |
+          # GitHub starts this shell with -e; a detector that exits 1 (it found something) must not end the step.
+          set -uo pipefail; set +e
+          export OUT="$RUNNER_TEMP/out" TARGET="$PWD/target"
+          mkdir -p "$OUT"
+          export SHA="$(git -C target rev-parse HEAD)"
+          DEADLINE=$(( (TIMEOUT_MIN - 5) * 60 ))
+          # phase NAME CAP_SECONDS COMMAND: the cap shrinks to the time left, so the artifact upload always runs.
+          phase() {
+            [ -f "$OUT/skip" ] && return 0   # no manifest: nothing to install or detect
+            local name="$1" cap="$2" cmd="$3" code=0 left=$(( DEADLINE - SECONDS ))
+            [ "$cap" -gt "$left" ] && cap=$left
+            if [ "$cap" -le 0 ]; then echo 124 > "$OUT/$name.exit"; return 0; fi
+            echo "::group::$name"
+            (cd "$TARGET" && timeout -k 15 "$cap" bash -o pipefail -c "$cmd") 2>&1 | tail -c 3000000 > "$OUT/$name.log"
+            code=${PIPESTATUS[0]}
+            echo "$code" > "$OUT/$name.exit"
+            tail -n 15 "$OUT/$name.log"
+            echo "::endgroup::"
+          }
+          has() { [ -e "$TARGET/$1" ]; }
+          HALF=$(( DEADLINE / 2 ))
+
+          case "$ECOSYSTEM" in
+            python)
+              if ! has pyproject.toml && ! has setup.py && ! has setup.cfg && ! has requirements.txt; then echo no-manifest > "$OUT/skip"; fi
+              phase setup "$HALF" '
+                rc=0
+                uv venv -q
+                if [ -f uv.lock ]; then uv sync -q --all-extras --locked || uv sync -q --all-extras || rc=1
+                elif [ -f pyproject.toml ] || [ -f setup.py ] || [ -f setup.cfg ]; then uv pip install -q -e ".[dev]" || uv pip install -q -e . || rc=1
+                else uv pip install -q -r requirements.txt || rc=1; fi
+                uv pip install -q deptry || rc=1
+                exit $rc'
+              phase deptry "$HALF" '.venv/bin/deptry . --no-ansi --json-output "$OUT/deptry.json"'
+              ;;
+            js)
+              has package.json || echo no-manifest > "$OUT/skip"
+              phase setup "$HALF" '
+                rc=0
+                if [ -f pnpm-lock.yaml ]; then corepack enable && { pnpm install --frozen-lockfile || pnpm install; } || rc=1
+                elif [ -f yarn.lock ]; then
+                  corepack enable
+                  if [ -f .yarnrc.yml ]; then yarn install --immutable || yarn install || rc=1
+                  else yarn install --frozen-lockfile || yarn install || rc=1; fi
+                elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund || npm install --no-audit --no-fund || rc=1
+                else npm install --no-audit --no-fund || rc=1; fi
+                exit $rc'
+              phase knip "$HALF" 'npx --yes knip --no-exit-code --reporter json > "$OUT/knip.json" 2> "$OUT/knip.err"'
+              phase depcheck "$HALF" 'npx --yes depcheck --json > "$OUT/depcheck.json" 2> "$OUT/depcheck.err"'
+              ;;
+            rust)
+              has Cargo.toml || echo no-manifest > "$OUT/skip"
+              phase setup "$HALF" '
+                tag=$(curl -sLI -o /dev/null -w "%{url_effective}" https://github.com/bnjbvr/cargo-machete/releases/latest | sed "s|.*/||")
+                curl -fsSL "https://github.com/bnjbvr/cargo-machete/releases/download/$tag/cargo-machete-$tag-x86_64-unknown-linux-musl.tar.gz" | tar xz --strip-components=1 -C "$HOME/.cargo/bin" \
+                  || cargo install cargo-machete --locked'
+              phase machete "$HALF" 'cargo machete > "$OUT/machete.txt" 2>&1'
+              ;;
+            go)
+              has go.mod || echo no-manifest > "$OUT/skip"
+              phase setup "$HALF" 'go mod download'
+              phase tidy "$HALF" 'export GOFLAGS=-mod=mod; go mod tidy; git diff -U0 -- go.mod > "$OUT/tidy.diff"'
+              phase staticcheck "$HALF" 'export GOFLAGS=-mod=mod; go run honnef.co/go/tools/cmd/staticcheck@latest -checks U1000 ./... > "$OUT/staticcheck.txt" 2>&1'
+              phase deadcode "$HALF" 'export GOFLAGS=-mod=mod; go run golang.org/x/tools/cmd/deadcode@latest -test ./... > "$OUT/deadcode.txt" 2>&1'
+              ;;
+          esac
+          python3 "$RUNNER_TEMP/normalize.py" || echo "normalize.py failed"
+          if [ -f "$OUT/skip" ]; then
+            printf '{"v":1,"repo":"%s","ecosystem":"%s","sha":"%s","status":"no-manifest","hits":[],"dropped":[],"notes":[]}' "$REPO" "$ECOSYSTEM" "$SHA" > "$OUT/hits.json"
+          fi
+          [ -f "$OUT/hits.json" ] || printf '{"v":1,"repo":"%s","ecosystem":"%s","sha":"%s","status":"normalize-failed","hits":[],"dropped":[],"notes":[]}' "$REPO" "$ECOSYSTEM" "$SHA" > "$OUT/hits.json"
+          head -c 4000 "$OUT/hits.json"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screen-${{ matrix.slug }}
+          path: ${{ runner.temp }}/out
+          retention-days: 7
